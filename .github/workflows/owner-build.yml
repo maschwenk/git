@@ -3,6 +3,7 @@ name: owner-build
 on:
   push:
     branches: [owner]
+    tags: ['owner-*']
   pull_request:
     branches: [owner]
   workflow_dispatch:
@@ -15,17 +16,68 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - run: sudo apt-get update -q && sudo apt-get install -y -q cmake libcurl4-openssl-dev libexpat1-dev libssl-dev
       - run: >
           contrib/owner-build/build.sh "$RUNNER_TEMP/git" install test
-          T="t0013-sha1dc.sh t5300-pack-object.sh t5302-pack-index.sh t5510-fetch.sh t5601-clone.sh"
-      - run: '"$RUNNER_TEMP/git/bin/git" version --build-options'
-      - run: tar -C "$RUNNER_TEMP" -czf git-${{ matrix.runner }}.tar.gz git
+          T="t0013-sha1dc.sh t0410-partial-clone.sh t2080-parallel-checkout-basics.sh t5300-pack-object.sh t5302-pack-index.sh t5510-fetch.sh t5601-clone.sh t5616-partial-clone.sh"
+      - name: Verify safe-mode build options and shared libraries
+        run: |
+          set -euo pipefail
+          opts=$("$RUNNER_TEMP/git/bin/git" version --build-options)
+          printf '%s\n' "$opts"
+          printf '%s\n' "$opts" | grep -qx 'SHA-1: SHA1_DC'
+          printf '%s\n' "$opts" | grep -q '^zlib-ng: '
+          test "$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "$RUNNER_TEMP/git/bin/git" config --bool --default=false --get indexPack.unsafeObjectHash)" = false
+          test "$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "$RUNNER_TEMP/git/bin/git" config --bool --default=false --get checkout.cowCache)" = false
+          ! ldd "$RUNNER_TEMP/git/bin/git" "$RUNNER_TEMP/git/libexec/git-core/git-remote-https" | grep -q 'not found'
+      - run: tar -C "$RUNNER_TEMP" -czf "git-owner-linux-${{ matrix.arch }}.tar.gz" git
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: git-${{ matrix.runner }}
-          path: git-${{ matrix.runner }}.tar.gz
+          name: git-owner-linux-${{ matrix.arch }}
+          path: git-owner-linux-${{ matrix.arch }}.tar.gz
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/owner-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: git-owner-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release with SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum git-owner-linux-amd64.tar.gz git-owner-linux-arm64.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber \
+              git-owner-linux-amd64.tar.gz \
+              git-owner-linux-arm64.tar.gz \
+              SHA256SUMS
+          else
+            gh release create "$TAG" \
+              --target "$SHA" \
+              --title "$TAG" \
+              --notes "Owner Ubuntu 24.04 safe-mode build (SHA1_DC + zlib-ng) from ${SHA}." \
+              git-owner-linux-amd64.tar.gz \
+              git-owner-linux-arm64.tar.gz \
+              SHA256SUMS
+          fi
